@@ -1,0 +1,468 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace EventRegistrationSystem
+{
+    public class EventRegistration
+    {
+        public string RecordId { get; set; }
+
+        // 4 Domain Fields
+        public string ParticipantName { get; set; }
+        public string EventName { get; set; }
+        public string TicketType { get; set; }
+        public decimal RegistrationFee { get; set; }
+
+        public DateTime CreatedAt { get; set; }
+        public DateTime UpdatedAt { get; set; }
+        public bool IsActive { get; set; }
+        public string Checksum { get; set; }
+
+        // Method to serialize record into a consistent string format for hashing & storage
+        public string ToCsvLine()
+        {
+            return $"{RecordId}|{ParticipantName}|{EventName}|{TicketType}|{RegistrationFee}|{CreatedAt:o}|{UpdatedAt:o}|{IsActive}";
+        }
+
+        public static EventRegistration FromCsvLine(string line)
+        {
+            var parts = line.Split('|');
+            if (parts.Length < 9) return null; // Expected 8 fields + 1 checksum field
+
+            return new EventRegistration
+            {
+                RecordId = parts[0],
+                ParticipantName = parts[1],
+                EventName = parts[2],
+                TicketType = parts[3],
+                RegistrationFee = decimal.Parse(parts[4]),
+                CreatedAt = DateTime.Parse(parts[5]),
+                UpdatedAt = DateTime.Parse(parts[6]),
+                IsActive = bool.Parse(parts[7]),
+                Checksum = parts[8]
+            };
+        }
+    }
+
+    // ==========================================
+    // AUDIT LOGGER COMPONENT
+    // ==========================================
+    public class AuditLogger
+    {
+        private readonly string _auditFilePath;
+
+        public AuditLogger(string auditFilePath)
+        {
+            _auditFilePath = auditFilePath;
+        }
+
+        public void Log(string action, string details)
+        {
+            try
+            {
+                string logLine = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{action.ToUpper()}] {details}{Environment.NewLine}";
+                File.AppendAllText(_auditFilePath, logLine);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Critical Error writing to audit log: {ex.Message}");
+            }
+        }
+    }
+
+    // ==========================================
+    // VALIDATION COMPONENT
+    // ==========================================
+    public class ValidationComponent
+    {
+        public bool ValidateRegistration(string name, string eventName, string ticket, string feeStr, out decimal fee, out string error)
+        {
+            fee = 0;
+            if (string.IsNullOrWhiteSpace(name)) { error = "Participant Name cannot be empty."; return false; }
+            if (string.IsNullOrWhiteSpace(eventName)) { error = "Event Name cannot be empty."; return false; }
+            if (string.IsNullOrWhiteSpace(ticket)) { error = "Ticket Type cannot be empty."; return false; }
+            if (!decimal.TryParse(feeStr, out fee) || fee < 0) { error = "Registration Fee must be a valid non-negative number."; return false; }
+
+            error = string.Empty;
+            return true;
+        }
+    }
+
+    // ==========================================
+    // FILE REPOSITORY / DATA SERVICE
+    // ==========================================
+    public class RegistrationRepository
+    {
+        private readonly string _dataDirectory = "Data";
+        private readonly string _dataFilePath = @"Data\registrations.txt";
+        private readonly AuditLogger _logger;
+
+        public RegistrationRepository(AuditLogger logger)
+        {
+            _logger = logger;
+            InitializeStorage();
+        }
+
+        private void InitializeStorage()
+        {
+            try
+            {
+                if (!Directory.Exists(_dataDirectory))
+                {
+                    Directory.CreateDirectory(_dataDirectory);
+                }
+                if (!File.Exists(_dataFilePath))
+                {
+                    File.Create(_dataFilePath).Close();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Log("Error", $"Storage initialization failed: {ex.Message}");
+                Console.WriteLine($"System Initialization Error: {ex.Message}");
+            }
+        }
+
+        public string ComputeChecksum(EventRegistration record)
+        {
+            // Build string content containing core domain metrics to prevent modification
+            string rawContent = $"{record.RecordId}-{record.ParticipantName}-{record.EventName}-{record.TicketType}-{record.RegistrationFee}-{record.IsActive}";
+            using (SHA256 sha256 = SHA256.Create())
+            {
+                byte[] bytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(rawContent));
+                return Convert.ToBase64String(bytes);
+            }
+        }
+
+        public List<EventRegistration> GetAll()
+        {
+            var list = new List<EventRegistration>();
+            if (!File.Exists(_dataFilePath)) return list;
+
+            try
+            {
+                var lines = File.ReadAllLines(_dataFilePath);
+                foreach (var line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var record = EventRegistration.FromCsvLine(line);
+                    if (record != null)
+                    {
+                        // Verify Checksum Integrity
+                        string calculated = ComputeChecksum(record);
+                        if (calculated != record.Checksum)
+                        {
+                            _logger.Log("Error", $"Data integrity validation failed for Record ID: {record.RecordId}. Corrupted file data suspected.");
+                            Console.WriteLine($"[Warning] Data integrity warning: Record {record.RecordId} may have been altered externally.");
+                        }
+                        list.Add(record);
+                    }
+                }
+                _logger.Log("Read", $"Successfully fetched {list.Count} total records from storage file.");
+            }
+            catch (Exception ex)
+            {
+                _logger.Log("Error", $"Failed to read records from database file: {ex.Message}");
+            }
+            return list;
+        }
+
+        public void SaveAll(List<EventRegistration> records)
+        {
+            try
+            {
+                var lines = records.Select(r => $"{r.ToCsvLine()}|{r.Checksum}").ToArray();
+                File.WriteAllLines(_dataFilePath, lines);
+            }
+            catch (IOException ioEx)
+            {
+                _logger.Log("Error", $"I/O exception while writing file data: {ioEx.Message}");
+                throw;
+            }
+        }
+    }
+
+    // ==========================================
+    // REPORT GENERATOR COMPONENT
+    // ==========================================
+    public class ReportGenerator
+    {
+        public void GenerateRevenueReport(List<EventRegistration> records)
+        {
+            Console.Clear();
+            Console.WriteLine("==================================================");
+            Console.WriteLine("        EVENT REGISTRATION FINANCIAL REPORT       ");
+            Console.WriteLine("==================================================");
+
+            var activeRecords = records.Where(r => r.IsActive).ToList();
+
+            if (!activeRecords.Any())
+            {
+                Console.WriteLine("No active records available to construct a dynamic summary analytics report.");
+                return;
+            }
+
+            // Grouping logic based on EventName
+            var reportSummary = activeRecords
+                .GroupBy(r => r.EventName)
+                .Select(g => new {
+                    EventName = g.Key,
+                    TotalRegistrations = g.Count(),
+                    TotalRevenue = g.Sum(r => r.RegistrationFee)
+                });
+
+            Console.WriteLine($"{"Event Name",-20} | {"Total Signups",-15} | {"Revenue Generated",-15}");
+            Console.WriteLine(new string('-', 56));
+
+            foreach (var item in reportSummary)
+            {
+                Console.WriteLine($"{item.EventName,-20} | {item.TotalRegistrations,-15} | ₱{item.TotalRevenue,-14:N2}");
+            }
+            Console.WriteLine("==================================================");
+        }
+    }
+
+    // ==========================================
+    // MAIN APP / MENU CONTROLLER LOOP
+    // ==========================================
+    class Program
+    {
+        static void Main(string[] args)
+        {
+            AuditLogger logger = new AuditLogger("audit.log");
+            RegistrationRepository repository = new RegistrationRepository(logger);
+            ValidationComponent validator = new ValidationComponent();
+            ReportGenerator reportGenerator = new ReportGenerator();
+
+            bool exitSystem = false;
+
+            while (!exitSystem)
+            {
+                Console.WriteLine("\n--- EVENT REGISTRATION SYSTEM MANAGEMENT ---");
+                Console.WriteLine("1. Add Registration Record");
+                Console.WriteLine("2. View Active Records (With Filter Options)");
+                Console.WriteLine("3. Update Existing Record");
+                Console.WriteLine("4. Soft Delete Record (Mark Inactive)");
+                Console.WriteLine("5. Hard Delete Record (Purge permanently)");
+                Console.WriteLine("6. Generate Personalized Revenue Report");
+                Console.WriteLine("7. Exit Application");
+                Console.Write("Select an operation option (1-7): ");
+
+                string menuSelection = Console.ReadLine();
+
+                try
+                {
+                    switch (menuSelection)
+                    {
+                        case "1":
+                            AddRecordWorkflow(repository, validator, logger);
+                            break;
+                        case "2":
+                            ViewRecordsWorkflow(repository, logger);
+                            break;
+                        case "3":
+                            UpdateRecordWorkflow(repository, validator, logger);
+                            break;
+                        case "4":
+                            DeleteWorkflow(repository, logger, hardDelete: false);
+                            break;
+                        case "5":
+                            DeleteWorkflow(repository, logger, hardDelete: true);
+                            break;
+                        case "6":
+                            var currentRecords = repository.GetAll();
+                            reportGenerator.GenerateRevenueReport(currentRecords);
+                            logger.Log("Report", "Generated structural event revenue report summary.");
+                            break;
+                        case "7":
+                            exitSystem = true;
+                            logger.Log("Exit", "System processing closed gracefully via user exit.");
+                            Console.WriteLine("Closing system session gracefully. Execution terminated.");
+                            break;
+                        default:
+                            Console.WriteLine("Invalid selection interface value. Try picking a code item from 1 to 7.");
+                            logger.Log("Error", $"User provided invalid menu string entry option selection: '{menuSelection}'");
+                            break;
+                    }
+                }
+                catch (Exception mainCatch)
+                {
+                    logger.Log("Error", $"Unhandled runtime level error: {mainCatch.Message}");
+                    Console.WriteLine($"System intercepted a fatal operation exception error: {mainCatch.Message}");
+                }
+            }
+        }
+
+        private static void AddRecordWorkflow(RegistrationRepository repo, ValidationComponent val, AuditLogger log)
+        {
+            Console.Clear();
+            Console.WriteLine(">>> CREATE NEW REGISTRATION RECORD <<<");
+
+            Console.Write("Enter Participant Full Name: ");
+            string name = Console.ReadLine();
+            Console.Write("Enter Event Designation Name: ");
+            string eventName = Console.ReadLine();
+            Console.Write("Enter Ticket Tier Category: ");
+            string ticket = Console.ReadLine();
+            Console.Write("Enter Registration Fee Base Amount: ");
+            string feeInput = Console.ReadLine();
+
+            if (!val.ValidateRegistration(name, eventName, ticket, feeInput, out decimal validFee, out string errorMsg))
+            {
+                Console.WriteLine($"Validation Failed: {errorMsg}");
+                log.Log("Error", $"Failed to insert registration model due to: {errorMsg}");
+                return;
+            }
+
+            var allRecords = repo.GetAll();
+            string newId = (allRecords.Count + 1001).ToString(); // Simple, progressive unique key id strings
+
+            var registration = new EventRegistration
+            {
+                RecordId = newId,
+                ParticipantName = name,
+                EventName = eventName,
+                TicketType = ticket,
+                RegistrationFee = validFee,
+                CreatedAt = DateTime.Now,
+                UpdatedAt = DateTime.Now,
+                IsActive = true
+            };
+
+            registration.Checksum = repo.ComputeChecksum(registration);
+            allRecords.Add(registration);
+            repo.SaveAll(allRecords);
+
+            Console.WriteLine($"Record added successfully! Assigned unique ID: {newId}");
+            log.Log("Add", $"Created Registration record code reference ID {newId} mapped for customer user {name}.");
+        }
+
+        private static void ViewRecordsWorkflow(RegistrationRepository repo, AuditLogger log)
+        {
+            Console.Clear();
+            var list = repo.GetAll();
+
+            Console.WriteLine("Choose display view category configuration format option:");
+            Console.WriteLine("1. Display All Active Registrations");
+            Console.WriteLine("2. Filter Search Active Records by Event Name field parameter");
+            Console.Write("Enter option choice (1-2): ");
+            string viewChoice = Console.ReadLine();
+
+            IEnumerable<EventRegistration> queryResults = list.Where(r => r.IsActive);
+
+            if (viewChoice == "2")
+            {
+                Console.Write("Enter Target Event Name keyword string to cross-reference filter match query: ");
+                string keyword = Console.ReadLine()?.ToLower();
+                queryResults = queryResults.Where(r => r.EventName.ToLower().Contains(keyword ?? ""));
+                log.Log("Read", $"Filtered search runtime evaluations queried checking pattern string parameter: '{keyword}'");
+            }
+
+            var matchingList = queryResults.ToList();
+
+            Console.WriteLine($"\n--- DISPLAYING MATCHING REGISTERED ACTIVE ENTITIES ({matchingList.Count} items found) ---");
+            Console.WriteLine($"{"ID",-6} | {"Participant Name",-20} | {"Event Name",-18} | {"Ticket",-10} | {"Fee",-8}");
+            Console.WriteLine(new string('-', 73));
+
+            foreach (var item in matchingList)
+            {
+                Console.WriteLine($"{item.RecordId,-6} | {item.ParticipantName,-20} | {item.EventName,-18} | {item.TicketType,-10} | ₱{item.RegistrationFee,-7:N2}");
+            }
+        }
+
+        private static void UpdateRecordWorkflow(RegistrationRepository repo, ValidationComponent val, AuditLogger log)
+        {
+            Console.Clear();
+            Console.WriteLine(">>> UPDATE TARGET RECORD TRANSACTION INTERFACE <<<");
+            Console.Write("Provide target unique RecordId reference value to update: ");
+            string searchId = Console.ReadLine();
+
+            var records = repo.GetAll();
+            var target = records.FirstOrDefault(r => r.RecordId == searchId && r.IsActive);
+
+            if (target == null)
+            {
+                Console.WriteLine("Error: Unable to locate active record element using target index identifier mapping criteria.");
+                log.Log("Error", $"Failed update process task attempt. No target active record elements mapped for: ID '{searchId}'");
+                return;
+            }
+
+            Console.WriteLine($"\nModifying record for {target.ParticipantName} attending {target.EventName}");
+            Console.Write("Update Participant Name (Press Enter to preserve current value): ");
+            string inputName = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(inputName)) inputName = target.ParticipantName;
+
+            Console.Write("Update Event Name (Press Enter to preserve current value): ");
+            string inputEvent = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(inputEvent)) inputEvent = target.EventName;
+
+            Console.Write("Update Ticket Type (Press Enter to preserve current value): ");
+            string inputTicket = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(inputTicket)) inputTicket = target.TicketType;
+
+            Console.Write("Update Fee Amount (Press Enter to preserve current value): ");
+            string inputFee = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(inputFee)) inputFee = target.RegistrationFee.ToString();
+
+            if (!val.ValidateRegistration(inputName, inputEvent, inputTicket, inputFee, out decimal finalFee, out string errorMsg))
+            {
+                Console.WriteLine($"Validation Failed: {errorMsg}");
+                log.Log("Error", $"Record modification transaction validation runtime rejection error item details: {errorMsg}");
+                return;
+            }
+
+            // Apply updates
+            target.ParticipantName = inputName;
+            target.EventName = inputEvent;
+            target.TicketType = inputTicket;
+            target.RegistrationFee = finalFee;
+            target.UpdatedAt = DateTime.Now;
+
+            // Recompute Checksum following changes to maintain storage integrity
+            target.Checksum = repo.ComputeChecksum(target);
+
+            repo.SaveAll(records);
+            Console.WriteLine("Record updated successfully!");
+            log.Log("Update", $"Modified state fields for registration tracking file system record reference ID: {searchId}.");
+        }
+
+        private static void DeleteWorkflow(RegistrationRepository repo, AuditLogger log, bool hardDelete)
+        {
+            Console.Clear();
+            string deleteTypeString = hardDelete ? "HARD PURGE DELETE" : "SOFT DELETE INACTIVE";
+            Console.WriteLine($">>> RECORD CONSOLE TERMINATION WORKFLOW: {deleteTypeString} <<<");
+            Console.Write("Enter specific system identification target RecordId sequence: ");
+            string targetId = Console.ReadLine();
+
+            var records = repo.GetAll();
+            var target = records.FirstOrDefault(r => r.RecordId == targetId);
+
+            if (target == null || (!hardDelete && !target.IsActive))
+            {
+                Console.WriteLine("Action Terminated: Element tracking identifier not found or item is already soft deleted.");
+                log.Log("Error", $"Target file remove lookup failed verification criteria checking target string ID: {targetId}");
+                return;
+            }
+
+            if (hardDelete)
+            {
+                records.Remove(target);
+                log.Log("Delete", $"Executed Permanent Storage Hard Purge cleaning tracking system index data reference row ID: {targetId}");
+            }
+            else
+            {
+                target.IsActive = false;
+                target.UpdatedAt = DateTime.Now;
+                target.Checksum = repo.ComputeChecksum(target); // Recompute checksum for updated status flag
+                log.Log("Delete", $"Executed operational database target record Soft-Delete flag inversion state set on registration row ID: {targetId}");
+            }
+
+            repo.SaveAll(records);
+            Console.WriteLine($"Record deletion ({deleteTypeString}) operation executed effectively.");
+        }
+    }
+}
